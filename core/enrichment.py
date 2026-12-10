@@ -7,7 +7,8 @@ from urllib.error import HTTPError
 
 
 logger = logging.getLogger(__name__)
-GEMINI_DEFAULT_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
+GEMINI_DEFAULT_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite")
+GEMINI_ALTERNATE_MODEL = "gemini-3.8-flash"
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
 RESULT_SCHEMA = {
     "type": "object",
@@ -144,15 +145,11 @@ def gemini_request(path, body, api_key, timeout, *, revision=None):
 
 
 def gemini_interactions_output(prompt, model, api_key, timeout):
-    generation_config = {"temperature": 0.1}
-    if model in (*GEMINI_DEFAULT_MODELS, "gemini-3.6-flash"):
-        generation_config["thinking_level"] = "minimal"
-
     payload = gemini_request("interactions", {
         "model": model,
         "input": prompt,
         "store": False,
-        "generation_config": generation_config,
+        "generation_config": {"thinking_level": "low"},
         "response_format": {
             "type": "text",
             "mime_type": "application/json",
@@ -177,7 +174,7 @@ def gemini_output(prompt, model, api_key, timeout):
         "responseMimeType": "application/json",
         "responseJsonSchema": RESULT_SCHEMA,
     }
-    if model in (*GEMINI_DEFAULT_MODELS, "gemini-3.6-flash"):
+    if model in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash"):
         generation_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
     payload = gemini_request(f"models/{model}:generateContent", {
@@ -207,6 +204,20 @@ def openai_output(prompt, model, api_key, timeout):
     return response.output_text
 
 
+def gemini_error_status(error):
+    if not isinstance(error, HTTPError):
+        return None
+
+    try:
+        status = json.loads(error.read(4096))["error"]["status"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+    if isinstance(status, str) and len(status) <= 40 and status.isascii() and status.isupper() and status.replace("_", "").isalpha():
+        return status
+    return None
+
+
 def enrich_subscriptions(subscriptions):
     if not subscriptions:
         return {"subscriptions": [], "warnings": [], "error": ""}
@@ -216,10 +227,8 @@ def enrich_subscriptions(subscriptions):
     providers = []
     if gemini_api_key:
         models = gemini_models()
-        attempts = (
-            [(model, "interactions", gemini_interactions_output) for model in models]
-            + [(model, "generateContent", gemini_output) for model in models]
-        )
+        attempts = [(model, "generateContent", gemini_output) for model in models]
+        attempts.append((GEMINI_ALTERNATE_MODEL, "interactions", gemini_interactions_output))
         providers.append(("gemini", gemini_api_key, attempts))
     if openai_api_key:
         model = os.getenv("OPENAI_MODEL", "").strip() or "gpt-5-mini"
@@ -240,6 +249,7 @@ def enrich_subscriptions(subscriptions):
     # Leave time for a second provider when configured, without letting retries
     # grow with the number of merchants or configured models.
     deadline = monotonic() + 35
+    gemini_unavailable = False
     for provider, key, attempts in providers:
         is_gemini = provider == "gemini"
         provider_deadline = deadline - 15 if is_gemini and openai_api_key else deadline
@@ -257,10 +267,13 @@ def enrich_subscriptions(subscriptions):
                 enriched = apply_enrichment(subscriptions, generate(prompt, model, key, timeout))
             except Exception as error:
                 status = error.code if isinstance(error, HTTPError) else getattr(error, "status_code", None)
+                google_status = gemini_error_status(error) if is_gemini else None
                 logger.warning(
-                    "Enrichment failed for %s %s model %s (%s, status=%s)",
-                    provider, endpoint, model, type(error).__name__, status,
+                    "Enrichment failed for %s %s model %s (%s, status=%s, provider_status=%s)",
+                    provider, endpoint, model, type(error).__name__, status, google_status,
                 )
+                if is_gemini and (status == 503 or isinstance(error, TimeoutError)):
+                    gemini_unavailable = True
                 # Gemini quotas can be model-specific. Try another model on a 429.
                 if status in (401, 402, 403):
                     break
@@ -274,10 +287,12 @@ def enrich_subscriptions(subscriptions):
                     "enrichment_endpoint": endpoint,
                 }
 
-    warning = (
-        "AI enrichment is temporarily unavailable. Rule-based categories were used."
-        if providers else "AI enrichment is not configured. Rule-based categories were used."
-    )
+    if gemini_unavailable and not openai_api_key:
+        warning = "Gemini is temporarily unavailable. Rule-based categories were used."
+    elif providers:
+        warning = "AI enrichment is temporarily unavailable. Rule-based categories were used."
+    else:
+        warning = "AI enrichment is not configured. Rule-based categories were used."
     return {
         "subscriptions": fallback_enrich(subscriptions),
         "warnings": [warning],
