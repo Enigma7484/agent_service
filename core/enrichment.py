@@ -2,12 +2,12 @@ import json
 import logging
 import os
 import urllib.request
-from time import monotonic
+from time import monotonic, sleep
 from urllib.error import HTTPError
 
 
 logger = logging.getLogger(__name__)
-GEMINI_DEFAULT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
+GEMINI_DEFAULT_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
 RESULT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -134,7 +134,7 @@ def gemini_output(prompt, model, api_key, timeout):
         "responseMimeType": "application/json",
         "responseJsonSchema": RESULT_SCHEMA,
     }
-    if model in GEMINI_DEFAULT_MODELS:
+    if model in (*GEMINI_DEFAULT_MODELS, "gemini-3.6-flash"):
         generation_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
     request = urllib.request.Request(
@@ -200,13 +200,19 @@ def enrich_subscriptions(subscriptions):
     # grow with the number of merchants or configured models.
     deadline = monotonic() + 35
     for provider, models, key, generate in providers:
-        provider_deadline = deadline - 15 if provider == "gemini" and openai_api_key else deadline
-        for model in models:
+        is_gemini = provider == "gemini"
+        provider_deadline = deadline - 15 if is_gemini and openai_api_key else deadline
+        attempts = [(model, False) for model in models]
+        retry_scheduled = False
+        for model, is_retry in attempts:
+            if is_retry and provider_deadline - monotonic() >= 2:
+                sleep(1)
             remaining = provider_deadline - monotonic()
             if remaining < 1:
                 break
             try:
-                enriched = apply_enrichment(subscriptions, generate(prompt, model, key, min(remaining, 18)))
+                timeout = min(remaining, 12 if is_gemini else 18)
+                enriched = apply_enrichment(subscriptions, generate(prompt, model, key, timeout))
             except Exception as error:
                 status = error.code if isinstance(error, HTTPError) else getattr(error, "status_code", None)
                 logger.warning(
@@ -216,6 +222,12 @@ def enrich_subscriptions(subscriptions):
                 # Gemini quotas can be model-specific. Try another model on a 429.
                 if status in (401, 402, 403):
                     break
+                if is_gemini and not retry_scheduled and (
+                    isinstance(error, TimeoutError) or status in (500, 502, 503, 504)
+                ):
+                    # Try the other models first. Replay only one transient failure.
+                    attempts.append((model, True))
+                    retry_scheduled = True
             else:
                 return {
                     "subscriptions": enriched,
