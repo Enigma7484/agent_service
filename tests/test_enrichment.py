@@ -4,10 +4,14 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from core.enrichment import enrich_subscriptions
+from core.enrichment import enrich_subscriptions, gemini_models
 
 
 class GeminiFallbackTest(unittest.TestCase):
+    def test_replaces_the_deprecated_configured_model_and_keeps_a_fallback(self):
+        with patch.dict(os.environ, {"GEMINI_MODEL": "models/gemini-3.5-flash"}, clear=True):
+            self.assertEqual(gemini_models(), ["gemini-3.6-flash", "gemini-3.5-flash-lite"])
+
     def test_tries_second_model_on_timeout_or_rate_limit(self):
         subscriptions = [{"merchant": "Sample merchant", "avg_amount": 15}]
         classification = json.dumps({
