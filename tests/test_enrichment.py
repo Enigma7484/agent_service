@@ -1,10 +1,11 @@
 import json
 import os
 import unittest
+from io import BytesIO
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from core.enrichment import enrich_subscriptions, gemini_models
+from core.enrichment import enrich_subscriptions, gemini_interactions_output, gemini_models
 
 
 class GeminiFallbackTest(unittest.TestCase):
@@ -24,25 +25,50 @@ class GeminiFallbackTest(unittest.TestCase):
         ):
             with self.subTest(error=type(error).__name__):
                 with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True):
-                    with patch("core.enrichment.gemini_output", side_effect=[error, self.classification]) as generate:
+                    with patch("core.enrichment.gemini_interactions_output", side_effect=[error, self.classification]) as generate:
                         result = enrich_subscriptions(self.subscriptions)
 
                 models = [call.args[1] for call in generate.call_args_list]
                 self.assertEqual(models, ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"])
                 self.assertEqual(result["enrichment_provider"], "gemini")
                 self.assertEqual(result["enrichment_model"], "gemini-3.5-flash-lite")
+                self.assertEqual(result["enrichment_endpoint"], "interactions")
                 self.assertEqual(result["subscriptions"][0]["avg_amount"], 15)
                 self.assertEqual(result["warnings"], [])
 
-    def test_retries_one_transient_failure_after_trying_the_alternate_model(self):
+    @patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True)
+    @patch("core.enrichment.sleep")
+    @patch("core.enrichment.gemini_output")
+    @patch("core.enrichment.gemini_interactions_output")
+    def test_falls_back_to_generate_content_after_interactions_fails(self, interactions, generate, backoff):
         unavailable = HTTPError("https://example.test", 503, "Unavailable", {}, None)
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True):
-            with patch("core.enrichment.sleep") as backoff:
-                with patch("core.enrichment.gemini_output", side_effect=[unavailable, TimeoutError(), self.classification]) as generate:
-                    result = enrich_subscriptions(self.subscriptions)
+        interactions.side_effect = [unavailable, TimeoutError()]
+        generate.return_value = self.classification
+        result = enrich_subscriptions(self.subscriptions)
 
-        models = [call.args[1] for call in generate.call_args_list]
-        self.assertEqual(models, ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
+        self.assertEqual([call.args[1] for call in interactions.call_args_list], gemini_models())
+        self.assertEqual(generate.call_args.args[1], "gemini-3.1-flash-lite")
+        self.assertEqual(generate.call_count, 1)
         backoff.assert_called_once_with(1)
         self.assertEqual(result["enrichment_model"], "gemini-3.1-flash-lite")
+        self.assertEqual(result["enrichment_endpoint"], "generateContent")
         self.assertEqual(result["warnings"], [])
+
+    @patch("core.enrichment.urllib.request.urlopen")
+    def test_interactions_extracts_only_model_output_and_disables_storage(self, urlopen):
+        urlopen.return_value = BytesIO(json.dumps({
+            "status": "completed",
+            "steps": [
+                {"type": "thought", "content": [{"type": "text", "text": "Ignore this."}]},
+                {"type": "model_output", "content": [{"type": "text", "text": self.classification}]},
+            ],
+        }).encode())
+
+        result = gemini_interactions_output("Sample prompt", "gemini-3.1-flash-lite", "test-key", 10)
+        self.assertEqual(result, self.classification)
+        request = urlopen.call_args.args[0]
+        self.assertTrue(request.full_url.endswith("/v1beta/interactions"))
+        self.assertEqual(request.get_header("Api-revision"), "2026-05-20")
+        body = json.loads(request.data)
+        self.assertIs(body["store"], False)
+        self.assertEqual(body["response_format"]["mime_type"], "application/json")

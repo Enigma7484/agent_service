@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 
 logger = logging.getLogger(__name__)
 GEMINI_DEFAULT_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
+GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
 RESULT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -128,6 +129,48 @@ def apply_enrichment(subscriptions, text):
     return enriched
 
 
+def gemini_request(path, body, api_key, timeout, *, revision=None):
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    if revision:
+        headers["Api-Revision"] = revision
+    request = urllib.request.Request(
+        f"{GEMINI_API}/{path}",
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def gemini_interactions_output(prompt, model, api_key, timeout):
+    generation_config = {"temperature": 0.1}
+    if model in (*GEMINI_DEFAULT_MODELS, "gemini-3.6-flash"):
+        generation_config["thinking_level"] = "minimal"
+
+    payload = gemini_request("interactions", {
+        "model": model,
+        "input": prompt,
+        "store": False,
+        "generation_config": generation_config,
+        "response_format": {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": RESULT_SCHEMA,
+        },
+    }, api_key, timeout, revision="2026-05-20")
+
+    if payload.get("status") != "completed":
+        raise ValueError("Gemini interaction did not complete")
+    return "".join(
+        part["text"]
+        for step in payload.get("steps", [])
+        if step.get("type") == "model_output"
+        for part in step.get("content", [])
+        if part.get("type") == "text"
+    )
+
+
 def gemini_output(prompt, model, api_key, timeout):
     generation_config = {
         "temperature": 0.1,
@@ -137,17 +180,10 @@ def gemini_output(prompt, model, api_key, timeout):
     if model in (*GEMINI_DEFAULT_MODELS, "gemini-3.6-flash"):
         generation_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
 
-    request = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        data=json.dumps({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": generation_config,
-        }).encode("utf-8"),
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        payload = json.load(response)
+    payload = gemini_request(f"models/{model}:generateContent", {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": generation_config,
+    }, api_key, timeout)
     candidates = payload.get("candidates") or []
     parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
     return "".join(part.get("text", "") for part in parts if not part.get("thought"))
@@ -179,10 +215,15 @@ def enrich_subscriptions(subscriptions):
     openai_api_key = openai_key()
     providers = []
     if gemini_api_key:
-        providers.append(("gemini", gemini_models(), gemini_api_key, gemini_output))
+        models = gemini_models()
+        attempts = (
+            [(model, "interactions", gemini_interactions_output) for model in models]
+            + [(model, "generateContent", gemini_output) for model in models]
+        )
+        providers.append(("gemini", gemini_api_key, attempts))
     if openai_api_key:
         model = os.getenv("OPENAI_MODEL", "").strip() or "gpt-5-mini"
-        providers.append(("openai", [model], openai_api_key, openai_output))
+        providers.append(("openai", openai_api_key, [(model, "responses", openai_output)]))
 
     merchants = [
         {"id": index, "merchant": sub.get("merchant_normalized") or sub.get("merchant") or ""}
@@ -199,35 +240,30 @@ def enrich_subscriptions(subscriptions):
     # Leave time for a second provider when configured, without letting retries
     # grow with the number of merchants or configured models.
     deadline = monotonic() + 35
-    for provider, models, key, generate in providers:
+    for provider, key, attempts in providers:
         is_gemini = provider == "gemini"
         provider_deadline = deadline - 15 if is_gemini and openai_api_key else deadline
-        attempts = [(model, False) for model in models]
-        retry_scheduled = False
-        for model, is_retry in attempts:
-            if is_retry and provider_deadline - monotonic() >= 2:
-                sleep(1)
+        last_endpoint = None
+        for model, endpoint, generate in attempts:
             remaining = provider_deadline - monotonic()
             if remaining < 1:
                 break
+            if last_endpoint and last_endpoint != endpoint and remaining >= 2:
+                sleep(1)
+                remaining = provider_deadline - monotonic()
+            last_endpoint = endpoint
             try:
                 timeout = min(remaining, 12 if is_gemini else 18)
                 enriched = apply_enrichment(subscriptions, generate(prompt, model, key, timeout))
             except Exception as error:
                 status = error.code if isinstance(error, HTTPError) else getattr(error, "status_code", None)
                 logger.warning(
-                    "Enrichment failed for %s model %s (%s, status=%s)",
-                    provider, model, type(error).__name__, status,
+                    "Enrichment failed for %s %s model %s (%s, status=%s)",
+                    provider, endpoint, model, type(error).__name__, status,
                 )
                 # Gemini quotas can be model-specific. Try another model on a 429.
                 if status in (401, 402, 403):
                     break
-                if is_gemini and not retry_scheduled and (
-                    isinstance(error, TimeoutError) or status in (500, 502, 503, 504)
-                ):
-                    # Try the other models first. Replay only one transient failure.
-                    attempts.append((model, True))
-                    retry_scheduled = True
             else:
                 return {
                     "subscriptions": enriched,
@@ -235,6 +271,7 @@ def enrich_subscriptions(subscriptions):
                     "error": "",
                     "enrichment_provider": provider,
                     "enrichment_model": model,
+                    "enrichment_endpoint": endpoint,
                 }
 
     warning = (
