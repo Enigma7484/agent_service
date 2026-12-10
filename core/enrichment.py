@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 
 
 logger = logging.getLogger(__name__)
+GEMINI_DEFAULT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
 RESULT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -88,7 +89,7 @@ def gemini_models():
         for model in os.getenv("GEMINI_MODEL", "").split(",")
         if model.strip()
     ]
-    return list(dict.fromkeys([*configured, "gemini-3.5-flash"]))
+    return list(dict.fromkeys([*configured, *GEMINI_DEFAULT_MODELS]))
 
 
 def apply_enrichment(subscriptions, text):
@@ -126,15 +127,19 @@ def apply_enrichment(subscriptions, text):
 
 
 def gemini_output(prompt, model, api_key, timeout):
+    generation_config = {
+        "temperature": 0.1,
+        "responseMimeType": "application/json",
+        "responseJsonSchema": RESULT_SCHEMA,
+    }
+    if model in GEMINI_DEFAULT_MODELS:
+        generation_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+
     request = urllib.request.Request(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         data=json.dumps({
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-                "responseJsonSchema": RESULT_SCHEMA,
-            },
+            "generationConfig": generation_config,
         }).encode("utf-8"),
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         method="POST",
@@ -206,7 +211,8 @@ def enrich_subscriptions(subscriptions):
                     "Enrichment failed for %s model %s (%s, status=%s)",
                     provider, model, type(error).__name__, status,
                 )
-                if status in (401, 403, 429):
+                # Gemini quotas can be model-specific. Try another model on a 429.
+                if status in (401, 402, 403):
                     break
             else:
                 return {
