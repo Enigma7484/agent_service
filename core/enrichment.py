@@ -8,7 +8,6 @@ from urllib.error import HTTPError
 
 logger = logging.getLogger(__name__)
 GEMINI_DEFAULT_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
-GEMINI_MODEL_REPLACEMENTS = {"gemini-3.5-flash": "gemini-3.6-flash"}
 RESULT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -90,8 +89,9 @@ def gemini_models():
         for model in os.getenv("GEMINI_MODEL", "").split(",")
         if model.strip()
     ]
-    candidates = [*configured, *GEMINI_DEFAULT_MODELS]
-    return list(dict.fromkeys(GEMINI_MODEL_REPLACEMENTS.get(model, model) for model in candidates))
+    # Treat a deployment pinned to the previous default as using the defaults.
+    candidates = [model for model in configured if model != "gemini-3.5-flash"]
+    return list(dict.fromkeys([*candidates, *GEMINI_DEFAULT_MODELS]))
 
 
 def apply_enrichment(subscriptions, text):
